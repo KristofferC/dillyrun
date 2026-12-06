@@ -1,0 +1,31 @@
+# dillyrun - Guildrun Utility Mod
+
+A Windows mod for Guildrun Demo that adds fight replays, formation warnings, and shop reminders. Built for Guildrun Demo **0.5.14** with **MelonLoader 0.7.3**.
+
+## Features
+
+- **Fight replays.** Replay the last recorded battle from its results or leaderboard screen. Pause, change battle speed, and right-click a hero on the field or in the party bar to inspect them. Playback includes health and status indicators, damage numbers, combat effects, voices, and battle music. An incomplete recording disables Replay. If playback diverges from the original, it returns to results.
+- **Formation warnings.** Before combat, a red warning on Fight flags unmet positioning conditions. Hover Fight to see arrows to the affected equipment on the field and abilities in the party bar. The Rift Seal also warns when its wearer cannot advance a remaining class quest.
+- **Frozen shop reminder.** The Auction House shows portraits from your frozen shop. Matching auction heroes get a gold highlight and a snowflake beside their rank, even when their rank differs from the frozen offer.
+- **Shop pity bar.** Track progress toward an Act 1 A-rank or Act 2 S-rank hero. After five misses, the bar turns gold and shows the chance on the next fresh regular shop roll. Hover the bar for the rules.
+
+## Download and install
+
+1. Close Guildrun Demo. In Steam, right-click **Guildrun Demo** and choose **Manage → Browse local files**.
+2. Choose one download from the [latest release](https://github.com/dillyg10/dillyrun/releases/latest).
+   - [With MelonLoader](https://github.com/dillyg10/dillyrun/releases/latest/download/dillyrun-with-MelonLoader.zip) for a first-time mod installation.
+   - [Mod only](https://github.com/dillyg10/dillyrun/releases/latest/download/dillyrun-mod-only.zip) if MelonLoader is already installed.
+3. Extract the contents into the game folder, alongside Guildrun.exe. Both downloads place the mod at Mods/dillyrun.dll. If upgrading from the development build, remove Mods/GuildrunUtility.dll so only one copy loads.
+4. Launch the game through Steam. Allow time for MelonLoader to finish setup on first launch. Complete a fresh fight to use Replay.
+
+To uninstall dillyrun, close the game and remove Mods/dillyrun.dll.
+
+## Build from source
+
+With the .NET 6 SDK and the game's MelonLoader-generated IL2CPP assemblies installed, run:
+
+~~~powershell
+dotnet build mod/dillyrun.csproj -c Release
+~~~
+
+The output is outputs/dillyrun.dll. Set the MSBuild properties GameDir and Net6Runtime if your game or runtime is installed in a different location.
