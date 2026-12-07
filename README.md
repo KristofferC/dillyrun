@@ -1,5 +1,7 @@
 # dillyrun - Guildrun Utility Mod
 
+[![Download latest release](https://img.shields.io/badge/Download-latest%20release-238636)](https://github.com/dillyg10/dillyrun/releases/latest)
+
 A Windows mod for Guildrun Demo that adds fight replays, formation warnings, and shop reminders. Built for Guildrun Demo **0.5.14** with **MelonLoader 0.7.3**.
 
 ## Features

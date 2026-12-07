@@ -45,7 +45,7 @@ using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(Dillyrun.UtilityMod), "dillyrun", "1.0.0", "dillyg10")]
+[assembly: MelonInfo(typeof(Dillyrun.UtilityMod), "dillyrun", "1.1.0", "dillyg10")]
 [assembly: MelonGame("Leyline", "Guildrun")]
 
 namespace Dillyrun;
@@ -168,7 +168,6 @@ public sealed partial class UtilityMod : MelonMod
         var source = original.TryCast<Il2CppSystem.Collections.Generic.IDictionary<K,V>>();
         if (source == null) throw new InvalidOperationException($"Missing {field}; source dictionary cannot be copied.");
         var copy = new Il2CppSystem.Collections.Generic.Dictionary<K,V>(source);
-        LoggerInstance.Msg($"Restored missing {field} dictionary ({copy.Count} entries).");
         return copy.Cast<Il2CppSystem.Collections.Generic.IReadOnlyDictionary<K,V>>();
     }
 
@@ -593,21 +592,30 @@ public sealed partial class UtilityMod : MelonMod
             equator = RenderSettings.ambientEquatorColor, fog = RenderSettings.fogColor;
         private readonly float intensity = RenderSettings.ambientIntensity;
         private readonly bool fogEnabled = RenderSettings.fog;
-        public LightingState()
+        public LightingState(HashSet<int> activeGraphics = null)
         {
             foreach (var light in UnityEngine.Object.FindObjectsOfType<Light>())
                 lights[light] = (light.color,light.intensity);
-            foreach (var image in UnityEngine.Object.FindObjectsOfType<Image>(true))
+            var canvasSizes = new Dictionary<int, Vector2>();
+            foreach (var graphic in UnityEngine.Object.FindObjectsOfType<Graphic>())
             {
-                if (!image.canvas || !image.canvas.rootCanvas || !image.gameObject.scene.IsValid()) continue;
-                var size = image.rectTransform.rect.size;
-                var root = image.canvas.rootCanvas.GetComponent<RectTransform>().rect.size;
-                if (root.x > 0 && root.y > 0 && size.x >= root.x * .85f && size.y >= root.y * .85f)
+                if (!graphic.isActiveAndEnabled) continue;
+                activeGraphics?.Add(graphic.GetInstanceID());
+                var image = graphic.TryCast<Image>();
+                if (!image) continue;
+                var canvas = image.canvas;
+                if (!canvas) continue;
+                int id = canvas.GetInstanceID();
+                if (!canvasSizes.TryGetValue(id, out var rootSize))
                 {
-                    var color = image.color;
-                    if (!image.isActiveAndEnabled) continue;
-                    screenTints[image] = color;
+                    var root = canvas.rootCanvas;
+                    if (!root) continue;
+                    rootSize = root.GetComponent<RectTransform>().rect.size;
+                    canvasSizes.Add(id, rootSize);
                 }
+                var size = image.rectTransform.rect.size;
+                if (rootSize.x > 0 && rootSize.y > 0 && size.x >= rootSize.x * .85f && size.y >= rootSize.y * .85f)
+                    screenTints[image] = image.color;
             }
         }
         public void Apply()
@@ -727,10 +735,14 @@ public sealed partial class UtilityMod : MelonMod
                 prefix: Hook(nameof(BeforeRunnerStart)), postfix: Hook(nameof(RunnerStarted)));
             HarmonyInstance.Patch(AccessTools.DeclaredMethod(typeof(Il2CppEmber.Simulation.Core.Handlers.DamageHandler), "ApplyDamage"),
                 prefix: Hook(nameof(BeforeDamage)));
+            Patch(typeof(BoardController), "_HandleNotifications_b__38_0", nameof(FormationHeroPlaced));
             Patch(typeof(HealthBarView), "InitializeEquipmentSlots", nameof(EquipmentBarBound));
             Patch(typeof(HealthBarView), "UpdateEquipmentSlots", nameof(EquipmentBarBound));
             Patch(typeof(HealthBarView), "OnDestroy", nameof(EquipmentBarDestroyed));
             InstallFrozenShopHooks();
+            foreach (var method in AccessTools.GetDeclaredMethods(typeof(Il2CppEmber.Scopes.Battle.UI.Sidebar.InformationSidebarController)))
+                if (method.Name == "ShowHeroCard")
+                    HarmonyInstance.Patch(method, postfix: Hook(nameof(BattleCardShown)));
             Patch(typeof(Il2CppEmber.Scopes.Application.UI.Tooltips.TooltipView), "WithConditionalBonus", nameof(ReadItemCheck));
             Patch(typeof(DamageTextView), "PlayFeedback", nameof(NumberShown));
             Patch(typeof(Il2CppEmber.Simulation.UnityRuntime.Entities.Animations.AnimationHandler), "TriggerAnimation", nameof(AnimationTriggered));
@@ -786,6 +798,11 @@ public sealed partial class UtilityMod : MelonMod
 
     private static bool AllowLiveBattleInput() => instance == null || !instance.replayBlocker;
 
+    private static void BattleCardShown(Il2CppEmber.Scopes.Battle.UI.Sidebar.InformationSidebarController __instance)
+    {
+        if (instance != null && !instance.playing) instance.BindPreviewCard(__instance._heroCardView);
+    }
+
     private void Patch(Type type, string method, string postfix)
     {
         var target = AccessTools.DeclaredMethod(type, method) ?? throw new MissingMethodException(type.FullName, method);
@@ -800,7 +817,10 @@ public sealed partial class UtilityMod : MelonMod
         Clear();
     }
 
-    public override void OnSceneWasUnloaded(int buildIndex, string sceneName) { ClearAuctionMarks(); partyBindings.Clear(); Clear(); }
+    public override void OnSceneWasUnloaded(int buildIndex, string sceneName) { ClearAuctionMarks();
+        foreach (var binding in System.Linq.Enumerable.ToArray(partyBindings))
+            if (!binding.Value.Slot) partyBindings.Remove(binding.Key);
+        placedCells.Clear(); Clear(); }
 
     private static HarmonyMethod Hook(string name) => new HarmonyMethod(typeof(UtilityMod), name);
 
@@ -820,6 +840,10 @@ public sealed partial class UtilityMod : MelonMod
                     if (enemy != null) m.enemyIds.Add(enemy.EntityId);
             m.CopyClasses(__0.BattleConfig, false);
             m.openingSeed = __0.BattleConfig.Seed;
+            // Freeze mutable roster, stat and permanent-effect data before the live runner consumes it.
+            var openingConfig = new BattleConfig();
+            m.PrepareReplayConfig(openingConfig);
+            m.originalConfig = openingConfig;
             m.captureIds = true;
         }
         catch (Exception error) { m.invalid = true; m.LoggerInstance.Warning($"Replay input unavailable: {error.Message}"); }
@@ -831,8 +855,11 @@ public sealed partial class UtilityMod : MelonMod
         if (m == null || m.startingReplay) return;
         m.captureIds = false;
         if (__result == null || m.originalConfig == null) return;
+        var timer = System.Diagnostics.Stopwatch.StartNew();
         m.trackedEffects = UnityEngine.Object.FindObjectsOfType<EffectKeywordView>(true);
-        m.openingLight = new LightingState();
+        double effectsMs = timer.Elapsed.TotalMilliseconds;
+        m.openingLight = new LightingState(m.combatGraphics);
+        double lightingMs = timer.Elapsed.TotalMilliseconds - effectsMs;
         m.fightBiome = m.encounterBiome;
         m.fightVariation = m.encounterVariation;
         m.liveFrameAt = UnityEngine.Time.realtimeSinceStartupAsDouble;
@@ -842,10 +869,10 @@ public sealed partial class UtilityMod : MelonMod
         m.liveFrame = __result.FrameWrapper?.Frame?.Pointer ?? IntPtr.Zero;
         m.originalRng = __result.FrameWrapper?.Frame?.Rng?.TryCast<QtnRandomProvider>();
         m.combatHud = UnityEngine.Object.FindObjectOfType<BattleUIController>();
-        foreach (var graphic in UnityEngine.Object.FindObjectsOfType<Graphic>())
-            if (graphic.isActiveAndEnabled) m.combatGraphics.Add(graphic.GetInstanceID());
         foreach (var volume in UnityEngine.Object.FindObjectsOfType<UnityEngine.Rendering.Volume>())
             if (volume.isActiveAndEnabled) m.combatVolumes[volume.GetInstanceID()] = volume.weight;
+        if (timer.Elapsed.TotalMilliseconds >= 8)
+            m.LoggerInstance.Msg($"Replay presentation setup: {timer.Elapsed.TotalMilliseconds:F1} ms, including {effectsMs:F1} ms for effect discovery and {lightingMs:F1} ms for lighting and HUD capture ({m.combatGraphics.Count} active graphics).");
 
     }
 
@@ -1123,27 +1150,38 @@ public sealed partial class UtilityMod : MelonMod
     // Preserve the pose Unity actually rendered, including blended attack windups.
     private struct BonePose
     {
-        public Vector3 Position;
+        public Vector3 Position, Scale;
         public Quaternion Rotation;
     }
     private sealed class FighterPose
     {
         public Transform[] Source, Destination;
         public string[] Names;
-        public int SourceId, DestinationId, Cursor;
+        public int SourceId, DestinationId, Cursor, SkeletonLength;
         public readonly List<(int Step, BonePose[] Bones)> Frames = new();
     }
     private readonly Dictionary<EntityId,FighterPose> poses = new();
     private int poseBones, poseStep = -1;
 
-    private static Transform[] RigBones(SkinnedMeshRenderer mesh)
+    private static Transform[] RigBones(SkinnedMeshRenderer mesh, Transform fighter)
     {
-        var source = mesh.bones;
-        var bones = new Transform[source.Length];
-        for (int i = 0; i < bones.Length; i++) bones[i] = source[i];
-        return bones;
+        var bones = new List<Transform>();
+        foreach (var bone in mesh.bones) bones.Add(bone);
+        // Model growth can be applied above the skeleton or to the renderer itself.
+        void IncludeParents(Transform node)
+        {
+            if (!node || (node != fighter && !node.IsChildOf(fighter))) return;
+            while (node)
+            {
+                if (!bones.Contains(node)) bones.Add(node);
+                if (node == fighter) break;
+                node = node.parent;
+            }
+        }
+        IncludeParents(mesh.rootBone);
+        IncludeParents(mesh.transform);
+        return bones.ToArray();
     }
-
     private void CapturePoses()
     {
         if (!originalViews || poseStep == steps.Count || poseBones >= 2000000) return;
@@ -1154,7 +1192,7 @@ public sealed partial class UtilityMod : MelonMod
             if (!mesh || !mesh.enabled) continue;
             if (!poses.TryGetValue(fighter.EntityId, out var rig))
             {
-                poses[fighter.EntityId] = rig = new FighterPose { SourceId = mesh.GetInstanceID(), Source = RigBones(mesh) };
+                poses[fighter.EntityId] = rig = new FighterPose { SourceId = mesh.GetInstanceID(), SkeletonLength = mesh.bones.Length, Source = RigBones(mesh, fighter.transform) };
                 rig.Names = Array.ConvertAll(rig.Source, bone => bone ? bone.name : null);
             }
             if (rig.SourceId != mesh.GetInstanceID() || rig.Source.Length == 0) continue;
@@ -1162,7 +1200,7 @@ public sealed partial class UtilityMod : MelonMod
             for (int i = 0; i < frame.Length; i++)
             {
                 var bone = rig.Source[i];
-                if (bone) frame[i] = new BonePose { Position = bone.localPosition, Rotation = bone.localRotation };
+                if (bone) frame[i] = new BonePose { Position = bone.localPosition, Rotation = bone.localRotation, Scale = bone.localScale };
             }
             rig.Frames.Add((poseStep, frame));
             poseBones += frame.Length;
@@ -1181,7 +1219,7 @@ public sealed partial class UtilityMod : MelonMod
             if (rig.DestinationId != mesh.GetInstanceID())
             {
                 rig.DestinationId = mesh.GetInstanceID();
-                var bones = RigBones(mesh);
+                var bones = RigBones(mesh, fighter.transform);
                 rig.Destination = bones.Length == rig.Source.Length ? bones : null;
                 for (int i = 0; rig.Destination != null && i < bones.Length; i++)
                     if (!bones[i] || bones[i] == rig.Source[i] || bones[i].name != rig.Names[i])
@@ -1192,12 +1230,14 @@ public sealed partial class UtilityMod : MelonMod
             while (rig.Cursor + 1 < frames.Count && frames[rig.Cursor + 1].Step <= nextStep) rig.Cursor++;
             var a = frames[rig.Cursor];
             var b = frames[Math.Min(rig.Cursor + 1, frames.Count - 1)];
-            if (nextStep < a.Step || nextStep > b.Step) continue;
+            bool withinPose = nextStep >= a.Step && nextStep <= b.Step;
             float t = b.Step == a.Step ? 0 : (float)(nextStep - a.Step) / (b.Step - a.Step);
             for (int i = 0; i < rig.Destination.Length; i++)
             {
                 var bone = rig.Destination[i];
                 if (!bone) continue;
+                bone.localScale = Vector3.Lerp(a.Bones[i].Scale, b.Bones[i].Scale, t);
+                if (!withinPose || i >= rig.SkeletonLength) continue;
                 bone.localPosition = Vector3.Lerp(a.Bones[i].Position, b.Bones[i].Position, t);
                 bone.localRotation = Quaternion.Slerp(a.Bones[i].Rotation, b.Bones[i].Rotation, t);
             }
@@ -1758,10 +1798,12 @@ public sealed partial class UtilityMod : MelonMod
         {
             if (!target.IsActive || target.TooltipSource == null ||
                 (target.TooltipSource.TryCast<Il2CppEmber.Scopes.Application.UI.Tooltips.Sources.ItemEntryTooltipSource>() == null &&
-                 target.TooltipSource.TryCast<Il2CppEmber.Scopes.GameRun.Utilities.Tooltips.Sources.ItemInstanceTooltipSource>() == null)) continue;
+                 target.TooltipSource.TryCast<Il2CppEmber.Scopes.GameRun.Utilities.Tooltips.Sources.ItemInstanceTooltipSource>() == null &&
+                 target.TooltipSource.TryCast<Il2CppEmber.Scopes.Application.UI.Tooltips.Sources.AbilityEntryTooltipSource>() == null &&
+                 target.TooltipSource.TryCast<Il2CppEmber.Scopes.GameRun.Utilities.Tooltips.Sources.AbilityInstanceTooltipSource>() == null)) continue;
             var rect = target.GetComponent<RectTransform>();
             if (!rect || target.transform.IsChildOf(panel.transform)) continue;
-            var proxy = CreateRect("Replay item hover", replayOverlay.transform);
+            var proxy = CreateRect("Replay tooltip", replayOverlay.transform);
             var image = proxy.AddComponent<Image>();
             image.color = Color.clear;
             var tooltip = proxy.AddComponent<TooltipRaycastTarget>();
@@ -1867,6 +1909,208 @@ public sealed partial class UtilityMod : MelonMod
             }
         }
     }
+    private HeroCardView hoverCard;
+    private readonly List<(Image Icon, HeroCardAbilityView Ability, Il2CppTRavljen.Tooltip.TooltipObject Native)> previewAbilities = new();
+    private readonly List<(RectTransform Rect, ITooltipSource Source)> previewItems = new();
+    private RectTransform hoveredIcon;
+    private bool previewDetailsShown;
+    private Il2CppTRavljen.Tooltip.TooltipObject activeDiamondTip;
+    private TooltipView previewTip;
+
+    private void ResetReplayHover()
+    {
+        if (activeDiamondTip) activeDiamondTip.HideTooltip();
+        activeDiamondTip = null;
+        hoveredIcon = null;
+        if (previewTip) previewTip.gameObject.SetActive(false);
+    }
+
+    private void BindPreviewItemTargets(HeroCardView card)
+    {
+        var slots = card._equipmentSlots;
+        if (slots is null) return;
+        var heroId = card.HeroId;
+        var party = heroId is not null && heroId.HasValue
+            ? FindPreviewPartySlot(heroId.Value) : null;
+        int bound = 0;
+        for (int index = 0; index < slots.Count; index++)
+        {
+            try { if (BindPreviewItem(slots[index], party)) bound++; }
+            catch (Exception error)
+            {
+                LoggerInstance.Warning($"Inspection card equipment slot {index} unavailable: {error}");
+            }
+        }
+        LoggerInstance.Msg($"Inspection card bound {bound} occupied item tooltip targets.");
+    }
+
+    private Il2CppEmber.Scopes.GameRun.UI.Slots.HeroPanel.BottomHeroView FindPreviewPartySlot(HeroId hero)
+    {
+        foreach (var binding in partyBindings.Values)
+            if (binding.Slot && binding.Id.Guid.Equals(hero.Guid)) return binding.Slot;
+        return null;
+    }
+
+    private bool BindPreviewItem(Il2CppEmber.Scopes.GameRun.UI.Slots.PlaceholderSlotView slot,
+        Il2CppEmber.Scopes.GameRun.UI.Slots.HeroPanel.BottomHeroView party)
+    {
+        if (!slot) return false;
+        if (!slot._activeSlotParent || !slot._activeSlotParent.activeSelf) return false;
+        var target = slot._tooltipRaycastTarget;
+        var source = target ? target.TooltipSource : null;
+        if (party && party._itemSlotViews is { } equippedSlots)
+            foreach (var equipped in equippedSlots)
+            {
+                if (!equipped || equipped.SlotIndex != slot.SlotIndex || !equipped._activeSlotParent ||
+                    !equipped._activeSlotParent.activeSelf || !equipped._tooltipRaycastTarget) continue;
+                source = equipped._tooltipRaycastTarget.TooltipSource ?? source;
+                break;
+            }
+        if (source is null && slot._itemTooltipSource?._itemEntry is not null)
+            source = slot._itemTooltipSource.Cast<ITooltipSource>();
+        if (source is null) return false;
+        var rect = slot.GetComponent<RectTransform>();
+        if (!rect) return false;
+        previewItems.Add((rect, source));
+        return true;
+    }
+
+    private void BindPreviewCard(HeroCardView card)
+    {
+        ResetReplayHover();
+        if (previewTip && hoverCard != card) { UnityEngine.Object.Destroy(previewTip.gameObject); previewTip = null; }
+        hoverCard = card;
+        previewAbilities.Clear();
+        previewItems.Clear();
+        if (!card) return;
+        BindPreviewItemTargets(card);
+        var sources = new List<HeroCardAbilityView>(card.GetComponentsInChildren<HeroCardAbilityView>(true));
+        var id = card.HeroId;
+        if (id != null && id.HasValue)
+            foreach (var binding in partyBindings.Values)
+                if (binding.Slot && binding.Id.Guid.Equals(id.Value.Guid) && binding.Slot._abilitiesView)
+                    foreach (var ability in binding.Slot._abilitiesView._abilities)
+                        if (ability) sources.Insert(0, ability);
+
+        void Bind(Image icon, Il2CppTRavljen.Tooltip.TooltipObject native)
+        {
+            if (!icon || !icon.sprite) return;
+            var match = sources.Find(a => a && a._abilityIcon && a._abilityIcon.sprite == icon.sprite && a._abilityTooltipSource is { } source &&
+                (source._activeAbilityEntry != null || source._passiveAbilityEntry != null || source._rankModifierEntry != null));
+            if (match || native) previewAbilities.Add((icon, match, native));
+        }
+        Bind(card._rankBModifierIcon, card._rankBTooltipObject);
+        Bind(card._rankAModifierIcon, card._rankATooltipObject);
+        Bind(card._rankSModifierIcon, card._rankSTooltipObject);
+        foreach (var group in card.GetComponentsInChildren<HeroRankModifiersView>(true))
+            foreach (var modifier in group._modifiers)
+                if (modifier != null) Bind(modifier.Image, modifier.TooltipObject);
+        foreach (var ability in card.GetComponentsInChildren<HeroCardAbilityView>(true))
+            Bind(ability._abilityIcon, null);
+        LoggerInstance.Msg($"Inspection card hover bound {previewAbilities.Count} ability targets and {card._equipmentSlots?.Count ?? 0} equipment slots.");
+    }
+
+    private void UpdatePreviewHover()
+    {
+        if (!hoverCard || !hoverCard.gameObject.activeInHierarchy || Mouse.current == null ||
+            !hoverCard._nameText || hoverCard._nameText.canvasRenderer.GetInheritedAlpha() < .01f)
+        {
+            if (hoveredIcon) ResetReplayHover();
+            return;
+        }
+        var point = Mouse.current.position.ReadValue();
+        bool Hit(Image image)
+        {
+            if (!image || !image.isActiveAndEnabled || !image.canvas) return false;
+            var canvas = image.canvas.rootCanvas;
+            return RectTransformUtility.RectangleContainsScreenPoint(image.rectTransform, point,
+                canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera);
+        }
+        RectTransform hit = null;
+        ITooltipSource item = null;
+        var canvas = hoverCard._nameText.canvas.rootCanvas;
+        var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+        foreach (var entry in previewItems)
+        {
+            if (!entry.Rect || !entry.Rect.gameObject.activeInHierarchy ||
+                !RectTransformUtility.RectangleContainsScreenPoint(entry.Rect, point, camera)) continue;
+            hit = entry.Rect;
+            item = entry.Source;
+            break;
+        }
+        Il2CppEmber.Scopes.GameRun.Utilities.Tooltips.Sources.AbilityInstanceTooltipSource ability = null;
+        Il2CppTRavljen.Tooltip.TooltipObject native = null;
+        if (!hit)
+            foreach (var entry in previewAbilities)
+                if (Hit(entry.Icon))
+                { hit = entry.Icon.rectTransform; ability = entry.Ability?._abilityTooltipSource; native = entry.Native; break; }
+        bool details = Keyboard.current != null && Keyboard.current.shiftKey.isPressed;
+        if (hit == hoveredIcon)
+        {
+            if (!hit || activeDiamondTip || (previewTip && previewTip.gameObject.activeSelf && details == previewDetailsShown)) return;
+        }
+        else ResetReplayHover();
+        if (!hit) return;
+        if (ability == null && item is null)
+        {
+            if (native) { hoveredIcon = hit; activeDiamondTip = native; native.ShowTooltip(); }
+            return;
+        }
+        if (!formationTooltips) formationTooltips = UnityEngine.Object.FindObjectOfType<Il2CppEmber.Scopes.GameRun.Utilities.Tooltips.GameRunTooltipController>(true);
+        if (!formationTooltips || !formationTooltips._tooltipView) return;
+        if (!previewTip)
+        {
+            var template = formationTooltips._tooltipView;
+            previewTip = UnityEngine.Object.Instantiate(template, hoverCard.transform.parent);
+            // Unity copies the live view's generated children. The cloned view's
+            // runtime section list does not necessarily track those copies.
+            var container = previewTip._sectionsContainer;
+            if (container && template._sectionsContainer && template._sections is { } sections)
+            {
+                for (int i = 0; i < sections.Count; i++)
+                {
+                    var row = sections[i].Item1;
+                    if (!row || row.transform.parent != template._sectionsContainer) continue;
+                    int index = row.transform.GetSiblingIndex();
+                    if (index >= container.childCount) continue;
+                    var copy = container.GetChild(index).gameObject;
+                    copy.SetActive(false);
+                    UnityEngine.Object.Destroy(copy);
+                }
+            }
+            var rect = previewTip.GetComponent<RectTransform>();
+            var cardRect = hoverCard.GetComponent<RectTransform>();
+            rect.anchorMin = rect.anchorMax = cardRect.anchorMin;
+            rect.pivot = new Vector2(1,.5f);
+            rect.localScale = cardRect.localScale;
+            rect.position = cardRect.TransformPoint(new Vector3(cardRect.rect.xMin - 8, cardRect.rect.center.y, 0));
+            rect.SetAsLastSibling();
+            var group = previewTip.GetComponent<CanvasGroup>();
+            if (!group) group = previewTip.gameObject.AddComponent<CanvasGroup>();
+            group.blocksRaycasts = false;
+        }
+        hoveredIcon = hit;
+        previewTip.gameObject.SetActive(true);
+        previewTip.Clear();
+        previewTip.SetDetailsMode(details);
+        if (item is not null)
+        {
+            var instanceSource = item.TryCast<Il2CppEmber.Scopes.GameRun.Utilities.Tooltips.Sources.ItemInstanceTooltipSource>();
+            if (instanceSource is not null) instanceSource.Context = formationTooltips.Context;
+            item.PopulateView(previewTip, formationTooltips._tooltipConfig, formationTooltips._keywordParser);
+        }
+        else
+        {
+            ability.Context = formationTooltips.Context;
+            ability.PopulateView(previewTip, formationTooltips._tooltipConfig, formationTooltips._keywordParser);
+        }
+        previewTip.Show(details);
+        if (previewTip._canvasGroup) previewTip._canvasGroup.alpha = 1f;
+        LayoutRebuilder.ForceRebuildLayoutImmediate(previewTip.GetComponent<RectTransform>());
+        previewDetailsShown = details;
+        if (item is not null) LoggerInstance.Msg("Inspection card item hover reached tooltip display.");
+    }
+
     private Vector2? queuedInspectPoint;
     private bool rightWasDown;
     private void InspectReplayHero()
@@ -1954,7 +2198,8 @@ public sealed partial class UtilityMod : MelonMod
                 if (!picked.HasValue)
                 {
                     LoggerInstance.Msg($"No replay hero hit among {candidates} visible candidates at {Screen.width}x{Screen.height}.");
-                    if (inspectionCard) inspectionCard.gameObject.SetActive(false);
+                    ResetReplayHover();
+            if (inspectionCard) inspectionCard.gameObject.SetActive(false);
                     return;
                 }
                 if (!battleUi._gameRegistryReader.TryGetHeroData(picked.Value, out var hero) &&
@@ -1990,12 +2235,14 @@ public sealed partial class UtilityMod : MelonMod
                     }
                     var group = inspectionCard.GetComponent<CanvasGroup>();
                     if (!group) group = inspectionCard.gameObject.AddComponent<CanvasGroup>();
-                    group.blocksRaycasts = group.interactable = false;
+                    group.blocksRaycasts = true;
+                    group.interactable = false;
                 }
                 inspectionCard.gameObject.SetActive(true);
                 inspectionCard.SetHero(hero);
                 inspectionCard.Show(true, false);
                 inspectionCard.SetExpanded(true);
+                BindPreviewCard(inspectionCard);
                 // Keyword subscriptions on the cloned card still see the completed fight.
                 // Detach just its presentation, leaving the recorded party HUD indicators active.
                 foreach (var keyword in inspectionCard.GetComponentsInChildren<EffectKeywordView>(true))
@@ -2012,6 +2259,7 @@ public sealed partial class UtilityMod : MelonMod
                 {
                     var icon = ability._abilityIcon;
                     if (!icon || !icon.sprite) continue;
+
                     icon.material = null;
                     icon.color = Color.white;
                     icon.canvasRenderer.SetColor(Color.white);
@@ -2029,8 +2277,10 @@ public sealed partial class UtilityMod : MelonMod
                 inspectedHero = picked.Value;
                 displayedStep = -1;
             }
-            if (!inspectionCard || !inspectionCard.gameObject.activeSelf || displayedStep == nextStep) return;
-            if (!frame.TryGetEntity(inspectedHero, out var selected)) { inspectionCard.gameObject.SetActive(false); return; }
+            if (!inspectionCard || !inspectionCard.gameObject.activeSelf) return;
+            UpdatePreviewHover();
+            if (displayedStep == nextStep) return;
+            if (!frame.TryGetEntity(inspectedHero, out var selected)) { ResetReplayHover(); inspectionCard.gameObject.SetActive(false); return; }
             inspectionCard.SetStatsFromCharacter(selected.Cast<IReadOnlyCharacter>());
             int hp = expectedHp.TryGetValue(inspectedHero, out var saved) ? saved.Displayed : selected.CurrentHealth;
             inspectionCard._healthText.text = hp.ToString("N0");
@@ -2041,8 +2291,9 @@ public sealed partial class UtilityMod : MelonMod
         }
         catch (Exception error)
         {
+            ResetReplayHover();
             if (inspectionCard) inspectionCard.gameObject.SetActive(false);
-            LoggerInstance.Warning($"Replay hero inspection unavailable: {error.Message}");
+            LoggerInstance.Warning($"Replay hero inspection unavailable: {error}");
         }
     }
     public override void OnUpdate()
@@ -2050,6 +2301,7 @@ public sealed partial class UtilityMod : MelonMod
         CheckVisibleAuction();
         AnimateAuctionGlow();
         UpdatePityHover();
+        if (!playing) UpdatePreviewHover();
         UpdateFormationWarning();
         if (pendingAuction && --shopFrames <= 0)
         {
@@ -2163,7 +2415,7 @@ public sealed partial class UtilityMod : MelonMod
                     {
                         if (!expectedHp.TryGetValue(e.Id, out var saved) || e.CurrentHealth == saved.Displayed) continue;
                         if (saved.Alive != e.IsAlive())
-                            throw new InvalidOperationException($"Life-state mismatch at update {nextStep + 1} for {e.GetName()}: original alive={saved.Alive}, HP={saved.Displayed}; private alive={e.IsAlive()}, HP={e.CurrentHealth}.");
+                            throw new InvalidOperationException($"Life-state mismatch at update {nextStep + 1} for entity {e.Id} ({e.GetName()}): original alive={saved.Alive}, HP={saved.Displayed}; private alive={e.IsAlive()}, HP={e.CurrentHealth}.");
                         var stats = e.Stats;
                         if (corrections++ == 0)
                             LoggerInstance.Msg($"Reconciling private HP at update {nextStep + 1}: {e.GetName()}, original {saved.Displayed}, replay {e.CurrentHealth}.");
@@ -2361,6 +2613,8 @@ public sealed partial class UtilityMod : MelonMod
         navigation = null;
         replayVisibility = null;
         voiceIndex = statusIndex = 0;
+        ResetReplayHover();
+        BindPreviewCard(null);
         inspectionCard = null;
         nativeCardRect = null;
         numberLabels.Clear();

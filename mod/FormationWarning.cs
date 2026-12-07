@@ -32,7 +32,112 @@ public sealed partial class UtilityMod
     private readonly List<(RectTransform Shaft, RectTransform Left, RectTransform Right)> formationLines = new();
     private IsEffectTargetInBackRowCondition backRowCheck;
     private IsEffectTargetInFrontRowCondition frontRowCheck;
-    private IsEffectTargetOnlyAllyInBackTwoRowsCondition hermitCheck;
+    private bool InPlacementEdgeRows(Vector2Int cell, int rearwardSteps)
+    {
+        var board = formationBoard._boardDataReader;
+        if (!board.IsInPlayableRange(cell)) return false;
+        var rearward = HexGridUtils.IsCellBehind(Vector2Int.up, Vector2Int.zero) ? Vector2Int.up : Vector2Int.down;
+        var beyond = cell + rearward * rearwardSteps;
+        return !board.IsInBounds(beyond) || !board.IsInPlayableRange(beyond);
+    }
+    private bool InFrontPlacementRow(Vector2Int cell)
+    {
+        var board = formationBoard._boardDataReader;
+        if (!board.IsInPlayableRange(cell)) return false;
+        // The front edge borders the enemy half. The rear edge borders the outside of the board.
+        foreach (var step in FrontRowDirections)
+        {
+            var neighbor = cell + step;
+            if (board.IsInBounds(neighbor) && !board.IsInPlayableRange(neighbor)) return true;
+        }
+        return false;
+    }
+
+    private readonly Dictionary<HeroId, string> criticalDefenseReadings = new();
+
+    private bool CriticalDefensesFails(HeroId id, Vector2Int cell)
+    {
+        bool met = InFrontPlacementRow(cell);
+        string reading = $"placed {cell}, front row {met}";
+        if (!criticalDefenseReadings.TryGetValue(id, out var previous) || previous != reading)
+        {
+            LoggerInstance.Msg($"Critical Defenses on {id}: {reading}.");
+            criticalDefenseReadings[id] = reading;
+        }
+        return !met;
+    }
+    private readonly Dictionary<HeroId, Sprite> placementCriticalIcons = new();
+
+    // Use the same rank-key range as the shop tables. Placement can expose incomplete HeroData.
+    private const int MaxFormationRankKey = 8;
+
+    private bool CollectCriticalDefenses(HeroId id, HeroData hero, Vector2Int cell, BottomHeroView slot)
+    {
+        var modifiers = hero.AppliedRankModifiers;
+        if (modifiers is null) return CollectKnownCriticalDefenses(id, cell, slot);
+        for (int rank = 0; rank <= MaxFormationRankKey; rank++)
+        {
+            if (!modifiers.ContainsKey(rank)) continue;
+            var reference = modifiers[rank];
+            if (reference is null) continue;
+            var entry = Il2CppEmber.Balancing.BalancingExtensions.ToEntry(reference).TryCast<RankModifierEntry>();
+            if (entry is null) continue;
+            var title = (entry.Title ?? "").Replace(" ", "").Replace("_", "");
+            if (!title.Contains("CriticalDefenses", StringComparison.OrdinalIgnoreCase))
+            {
+                var named = entry.TryCast<Il2Cppgg.leyline.balancing.Data.INamedBalancingEntry>();
+                if (named is null || !string.Equals(Il2CppEmber.Balancing.Extensions.BalancingLocalizationExtensions.GetLocalizedName(named),
+                    "Critical Defenses", StringComparison.OrdinalIgnoreCase)) continue;
+            }
+            placementCriticalIcons[id] = entry.Icon;
+            break;
+        }
+        return CollectKnownCriticalDefenses(id, cell, slot);
+    }
+
+    private bool CollectKnownCriticalDefenses(HeroId id, Vector2Int cell, BottomHeroView slot)
+    {
+        if (!placementCriticalIcons.TryGetValue(id, out var sprite) || !sprite ||
+            !CriticalDefensesFails(id, cell)) return false;
+        if (!slot) return true;
+        foreach (var image in slot.GetComponentsInChildren<Image>())
+        {
+            if (!image || !image.isActiveAndEnabled || (image.sprite != sprite && image.overrideSprite != sprite)) continue;
+            if (formationAbilityIcons.Add(image.rectTransform.GetInstanceID()))
+                formationTargets.Add(image.rectTransform);
+            break;
+        }
+        return true;
+    }
+    private bool hasCriticalDefensesWarning;
+    private string lastCriticalSummary;
+
+    private static readonly Vector2Int[] FrontRowDirections = { Vector2Int.up, Vector2Int.down };
+
+    private static RankModifierEntry AppliedModifierForIcon(HeroData hero, Sprite icon)
+    {
+        if (!icon || hero.AppliedRankModifiers is not { } modifiers) return null;
+        for (int rank = 0; rank <= MaxFormationRankKey; rank++)
+        {
+            if (!modifiers.ContainsKey(rank)) continue;
+            var reference = modifiers[rank];
+            if (reference is null) continue;
+            var entry = Il2CppEmber.Balancing.BalancingExtensions.ToEntry(reference).TryCast<RankModifierEntry>();
+            if (entry is not null && entry.Icon == icon) return entry;
+        }
+        return null;
+    }
+
+    private readonly Dictionary<(int Board, HeroId Hero), Vector2Int> placedCells = new();
+
+    private static void FormationHeroPlaced(BoardController __instance,
+        Il2CppEmber.Scopes.Battle.Board.Notifications.HeroPlacedNotification __0)
+    {
+        if (instance == null) return;
+        instance.placedCells[(__instance.GetInstanceID(), __0.HeroId)] = __0.Position;
+        instance.formationHash = null;
+    }
+
     private float nextFormationCheck;
     private int? formationHash;
     private float nextFormationRefresh;
@@ -63,6 +168,9 @@ public sealed partial class UtilityMod
     }
 
     private RectTransform formationIcon;
+    private RectTransform formationArrowLayer;
+    private string lastArrowLayout;
+    private readonly HashSet<int> formationAbilityIcons = new();
     private bool fragmentFxAttached;
     private float nextFragmentLookup;
 
@@ -230,19 +338,30 @@ public sealed partial class UtilityMod
     private void CheckFormation()
     {
         if (!formationBoard) formationBoard = Object.FindObjectOfType<BoardController>();
-        if (!formationBoard) { ClearFormationPulses(); return; }
+        if (!formationBoard) { ClearFormationPulses(); if (formationArrowLayer) formationArrowLayer.gameObject.SetActive(false); return; }
         var button = formationBoard._startBattleButton;
         if (playing || !button || !button.isActiveAndEnabled ||
             formationBoard._runSessionDataReader.BattleFlowState.CurrentValue != Il2CppEmber.Scopes.GameRun.RunSession.Data.BattleFlowState.Placement)
         {
             ClearFormationPulses();
             if (formationSign) formationSign.gameObject.SetActive(false);
+            if (formationArrowLayer) formationArrowLayer.gameObject.SetActive(false);
+            lastArrowLayout = null;
+            placedCells.Clear();
+            criticalDefenseReadings.Clear();
+            placementCriticalIcons.Clear();
             formationHash = null;
             return;
         }
         if (!formationSign)
         {
             fragmentFxAttached = false;
+            if (formationArrowLayer) Object.Destroy(formationArrowLayer.gameObject);
+            var layer = CreateRect("Formation warning arrows", null);
+            var overlay = layer.AddComponent<Canvas>();
+            overlay.renderMode = RenderMode.ScreenSpaceOverlay;
+            overlay.sortingOrder = short.MaxValue;
+            formationArrowLayer = layer.GetComponent<RectTransform>();
             formationLines.Clear();
             formationHash = null;
             formationSign = CreateRect("Formation warning", button.transform).GetComponent<RectTransform>();
@@ -264,17 +383,26 @@ public sealed partial class UtilityMod
         bool refresh = formationHash == null || Time.unscaledTime >= nextFormationRefresh;
         if (refresh)
         {
+            nextFormationRefresh = Time.unscaledTime + 1f;
             foreach (var slot in Object.FindObjectsOfType<BottomHeroView>())
             {
                 if (!slot.isActiveAndEnabled || slot.IsEmpty || slot.IsReserveSlot) continue;
-                var owner = slot._HeroId_k__BackingField;
-                if (owner?.HasValue == true) partyBindings[slot.GetInstanceID()] = (slot, owner.Value);
+                int key = slot.GetInstanceID();
+                if (partyBindings.TryGetValue(key, out var binding) && binding.Slot == slot) continue;
+                // A placement screen can reuse an occupied HUD slot without calling SetHero.
+                // IL2CPP can throw while wrapping an unset nullable during the UI transition.
+                try
+                {
+                    var owner = slot.HeroId;
+                    if (owner is not null && owner.HasValue) partyBindings[key] = (slot, owner.Value);
+                }
+                catch (NullReferenceException) { continue; }
             }
-            nextFormationRefresh = Time.unscaledTime + 1f;
         }
-        var heroes = new List<(BottomHeroView Slot, Vector2Int Cell, HeroData Holder)>();
+        var heroes = new List<(BottomHeroView Slot, Vector2Int Cell, HeroData Holder, HeroId Id)>();
 
         var hash = new HashCode();
+        var fieldHeroes = new List<(HeroId Id, HeroData Data, Vector2Int Cell)>();
         var candidates = new List<(Il2CppEmber.Scopes.GameRun.UI.Slots.PlaceholderSlotView Slot, RectTransform Target, bool Seal)>();
         if (!combatHud) combatHud = Object.FindObjectOfType<BattleUIController>();
         foreach (var pair in partyBindings.Values)
@@ -282,9 +410,13 @@ public sealed partial class UtilityMod
             var slot = pair.Slot;
             if (!slot || !slot.isActiveAndEnabled || slot.IsReserveSlot || slot.IsEmpty ||
                 slot._gameRegistryReader == null || !slot._gameRegistryReader.TryGetHeroData(pair.Id,out var data) || data == null) continue;
-            var holder = data.Cast<HeroData>();
-            var cell = holder.CellPosition;
-            heroes.Add((slot,cell,holder));
+            var holder = data.TryCast<HeroData>();
+            if (holder is null) continue;
+            if (slot._gameRegistryReader.IsHeroInReserve(pair.Id)) continue;
+            if (!placedCells.TryGetValue((formationBoard.GetInstanceID(), pair.Id), out var cell))
+                cell = holder.CellPosition;
+            if (!formationBoard._boardDataReader.IsInBounds(cell)) continue;
+            heroes.Add((slot,cell,holder,pair.Id));
 
             hash.Add(pair.Id.GetHashCode()); hash.Add(cell); hash.Add(slot.GetInstanceID());
             foreach (var ability in slot._abilitiesView._abilities)
@@ -299,6 +431,18 @@ public sealed partial class UtilityMod
             var registry = combatHud._gameRegistryReader;
             if (registry == null || !registry.TryGetHeroData(owner, out var ownerData) || ownerData == null ||
                 registry.IsHeroInReserve(owner)) continue;
+            var fieldHero = ownerData.TryCast<HeroData>();
+            if (fieldHero is not null)
+            {
+                if (!placedCells.TryGetValue((formationBoard.GetInstanceID(), owner), out var fieldCell))
+                    fieldCell = fieldHero.CellPosition;
+                if (formationBoard._boardDataReader.IsInBounds(fieldCell))
+                {
+                    fieldHeroes.Add((owner, fieldHero, fieldCell));
+                    hash.Add(owner.Guid.GetHashCode());
+                    hash.Add(fieldCell);
+                }
+            }
             var slots = fieldBar._itemSlotViews;
             if (slots == null) continue;
             foreach (var fieldSlot in slots)
@@ -345,8 +489,11 @@ public sealed partial class UtilityMod
             }
             var previousTargets = formationTargets.ToArray();
             formationTargets.Clear();
+            hasCriticalDefensesWarning = false;
+            formationAbilityIcons.Clear();
             foreach (var hero in heroes)
             {
+                hasCriticalDefensesWarning |= CollectCriticalDefenses(hero.Id, hero.Holder, hero.Cell, hero.Slot);
                 int adjacent = 0;
                 bool allyBehind = false;
                 bool allyInFront = false;
@@ -362,17 +509,30 @@ public sealed partial class UtilityMod
                     if (!ability || !ability.gameObject.activeInHierarchy) continue;
                     var source = ability._abilityTooltipSource;
                     var passive = source?._passiveAbilityEntry?.TryCast<PassiveAbilityEntry>();
-                    var modifier = source?._rankModifierEntry?.TryCast<RankModifierEntry>();
+                    var modifier = source?._rankModifierEntry?.TryCast<RankModifierEntry>() ??
+                        AppliedModifierForIcon(hero.Holder, ability._abilityIcon?.sprite);
                     bool isLover = passive?.Title?.Contains("Lover", StringComparison.OrdinalIgnoreCase) == true;
                     bool needsBehind = false;
                     bool needsInFront = false;
                     bool needsOneNeighbor = modifier?.Title?.Replace(" ","").Contains("ScalingAttack",StringComparison.OrdinalIgnoreCase) == true;
                     string name = (modifier?.Title ?? "").Replace(" ", "").Replace("_", "");
-                    bool backRow = name.Contains("FromTheShadows", StringComparison.OrdinalIgnoreCase) ||
+                    bool fromShadows = name.Contains("FromTheShadows", StringComparison.OrdinalIgnoreCase);
+                    bool backRow =
                         name.Contains("RearSupport", StringComparison.OrdinalIgnoreCase);
-                    bool frontRow = name.Contains("CriticalDefenses", StringComparison.OrdinalIgnoreCase) ||
-                        name.Contains("MageArmor", StringComparison.OrdinalIgnoreCase);
+                    bool criticalDefenses = name.Contains("CriticalDefenses", StringComparison.OrdinalIgnoreCase);
+                    bool frontRow = name.Contains("MageArmor", StringComparison.OrdinalIgnoreCase);
                     bool aloneAtBack = name.Contains("Hermit", StringComparison.OrdinalIgnoreCase);
+                    if (!aloneAtBack && !fromShadows && !criticalDefenses && modifier != null)
+                    {
+                        var named = modifier.TryCast<Il2Cppgg.leyline.balancing.Data.INamedBalancingEntry>();
+                        if (named != null)
+                        {
+                            var displayName = Il2CppEmber.Balancing.Extensions.BalancingLocalizationExtensions.GetLocalizedName(named);
+                            fromShadows = string.Equals(displayName, "From the Shadows", StringComparison.OrdinalIgnoreCase);
+                            aloneAtBack = string.Equals(displayName, "Hermit", StringComparison.OrdinalIgnoreCase);
+                            criticalDefenses = string.Equals(displayName, "Critical Defenses", StringComparison.OrdinalIgnoreCase);
+                        }
+                    }
                     var effects = passive?.GetAllEffects() ?? modifier?.GetAllEffects();
                     if (effects != null)
                     {
@@ -397,20 +557,44 @@ public sealed partial class UtilityMod
                         needsInFront = string.Equals(wearer.Title, "Sal", StringComparison.OrdinalIgnoreCase);
                         needsBehind = !needsInFront;
                     }
-                    bool failedRow = false;
-                    if ((backRow || frontRow || aloneAtBack) && formationTooltips.Context?.BattleContextReader is { } reader)
+                    bool failedRow = aloneAtBack && (!InPlacementEdgeRows(hero.Cell, 2) ||
+                        heroes.Exists(other => other.Slot != hero.Slot && InPlacementEdgeRows(other.Cell, 2)));
+                    if (fromShadows) failedRow |= !InPlacementEdgeRows(hero.Cell, 1);
+                    if (criticalDefenses)
+                    {
+                        placementCriticalIcons[hero.Id] = ability._abilityIcon.sprite;
+                        failedRow |= CriticalDefensesFails(hero.Id, hero.Cell);
+                        hasCriticalDefensesWarning |= failedRow;
+                    }
+                    if (((backRow && !fromShadows) || (frontRow && !criticalDefenses)) && formationTooltips.Context?.BattleContextReader is { } reader)
                     {
                         var owner = hero.Holder.EntityId;
-                        if (backRow)
+                        if (backRow && !fromShadows)
                             failedRow |= !(backRowCheck ??= new()).IsTargetConditionMet(default, reader, null, owner);
-                        if (frontRow)
+                        if (frontRow && !criticalDefenses)
                             failedRow |= !(frontRowCheck ??= new()).IsTargetConditionMet(default, reader, null, owner);
-                        if (aloneAtBack)
-                            failedRow |= !(hermitCheck ??= new()).IsTargetConditionMet(default, reader, null, owner);
                     }
                     if (failedRow || (needsInFront && !allyInFront) || (needsBehind && !allyBehind) || (needsOneNeighbor && adjacent != 1))
-                        formationTargets.Add(ability._abilityIcon.rectTransform);
+                    {
+                        var icon = ability._abilityIcon.rectTransform;
+                        if (formationAbilityIcons.Add(icon.GetInstanceID())) formationTargets.Add(icon);
+                    }
                 }
+            }
+            foreach (var field in fieldHeroes)
+            {
+                if (heroes.Exists(h => h.Id.Guid.Equals(field.Id.Guid))) continue;
+                BottomHeroView bound = null;
+                foreach (var binding in partyBindings.Values)
+                {
+                    var slot = binding.Slot;
+                    if (slot && slot.isActiveAndEnabled && !slot.IsReserveSlot && binding.Id.Guid.Equals(field.Id.Guid))
+                    {
+                        bound = slot;
+                        break;
+                    }
+                }
+                hasCriticalDefensesWarning |= CollectCriticalDefenses(field.Id, field.Data, field.Cell, bound);
             }
             foreach (var candidate in candidates)
             {
@@ -426,18 +610,30 @@ public sealed partial class UtilityMod
             }
             if (formationHash == null || !System.Linq.Enumerable.SequenceEqual(previousTargets, formationTargets))
                 BuildFormationPulses();
+            var summary = $"party={heroes.Count}, field={fieldHeroes.Count}, known={placementCriticalIcons.Count}, critical warning={hasCriticalDefensesWarning}, ability targets={formationAbilityIcons.Count}";
+            if (summary != lastCriticalSummary)
+            {
+                LoggerInstance.Msg($"Formation warning state: {summary}");
+                lastCriticalSummary = summary;
+            }
             formationHash = signature;
         }
-        formationSign.gameObject.SetActive(formationTargets.Count > 0);
-        if (formationTargets.Count == 0) return;
+        formationSign.gameObject.SetActive(hasCriticalDefensesWarning || formationTargets.Count > 0);
+        if (formationTargets.Count == 0) { formationArrowLayer.gameObject.SetActive(false); lastArrowLayout = null; return; }
         AttachFragmentWarning(button);
         var canvas = button.GetComponentInParent<Canvas>().rootCanvas;
         var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
         bool hover = Mouse.current != null && RectTransformUtility.RectangleContainsScreenPoint(
             button.GetComponent<RectTransform>(), Mouse.current.position.ReadValue(),camera);
+        formationArrowLayer.gameObject.SetActive(hover);
+        if (!hover) { lastArrowLayout = null; return; }
+        var start = RectTransformUtility.WorldToScreenPoint(camera, formationIcon.TransformPoint(formationIcon.rect.center));
+        if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(formationArrowLayer, start, null, out var origin)) return;
+        float scale = canvas.scaleFactor;
+        var layout = new System.Text.StringBuilder();
         for (int i=0; i<Math.Max(formationTargets.Count,formationLines.Count); i++)
         {
-            if (i == formationLines.Count) formationLines.Add((WarningStroke(formationIcon), WarningStroke(formationIcon), WarningStroke(formationIcon)));
+            if (i == formationLines.Count) formationLines.Add((WarningStroke(formationArrowLayer), WarningStroke(formationArrowLayer), WarningStroke(formationArrowLayer)));
             var line = formationLines[i];
             bool show = hover && i < formationTargets.Count && formationTargets[i] && formationTargets[i].gameObject.activeInHierarchy;
             line.Shaft.gameObject.SetActive(show);
@@ -449,15 +645,23 @@ public sealed partial class UtilityMod
                 var targetCanvas = target.GetComponentInParent<Canvas>().rootCanvas;
                 var targetCamera = targetCanvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : targetCanvas.worldCamera;
                 var screen = RectTransformUtility.WorldToScreenPoint(targetCamera, target.TransformPoint(target.rect.center));
-                if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(formationIcon, screen, camera, out var center)) continue;
-                var direction = center.normalized;
-                var tip = center - direction * 8;
-                var wing = new Vector2(-direction.y, direction.x) * 5;
-                var tail = tip - direction * 11;
-                PlaceStroke(line.Shaft,direction * 17,tip,2.5f);
-                PlaceStroke(line.Left,tail + wing,tip,3);
-                PlaceStroke(line.Right,tail - wing,tip,3);
+                if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(formationArrowLayer, screen, null, out var end)) continue;
+                var direction = (end - origin).normalized;
+                var tip = end - direction * (8 * scale);
+                var wing = new Vector2(-direction.y, direction.x) * (5 * scale);
+                var tail = tip - direction * (11 * scale);
+                PlaceStroke(line.Shaft, origin + direction * (17 * scale), tip, 2.5f * scale);
+                PlaceStroke(line.Left, tail + wing, tip, 3 * scale);
+                PlaceStroke(line.Right, tail - wing, tip, 3 * scale);
+                layout.Append(formationAbilityIcons.Contains(target.GetInstanceID()) ? " ability@" : " item@");
+                layout.Append(Vector2Int.RoundToInt(screen));
             }
+        }
+        string endpoints = layout.ToString();
+        if (lastArrowLayout != endpoints)
+        {
+            LoggerInstance.Msg($"Formation arrows on Fight hover ({Screen.width}x{Screen.height}):{endpoints}");
+            lastArrowLayout = endpoints;
         }
     }
 
@@ -473,6 +677,7 @@ public sealed partial class UtilityMod
             ClearFormationPulses();
             if (formationSign) formationSign.gameObject.SetActive(false);
             formationHash = null;
+            if (formationArrowLayer) formationArrowLayer.gameObject.SetActive(false);
             nextFormationCheck = Time.unscaledTime + 3;
             LoggerInstance.Warning($"Formation warning unavailable: {error}");
         }
